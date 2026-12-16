@@ -14,17 +14,19 @@ Labels color the plot only and never enter affinity calculation or optimization.
 
 ## Run
 
-Requires Python 3.10+ and NumPy. No downloads, services, keys or GPU are needed.
+Use Python 3.10 or newer. Installing NumPy may need network access.
+The experiment itself runs locally on a CPU with synthetic data.
 
-```console
+```bash
 python -m venv .venv
+source .venv/bin/activate  # PowerShell users can run .\.venv\Scripts\Activate.ps1 instead
 python -m pip install -r requirements.txt
 python demo.py
 python demo.py --threshold 0.0002 --exaggeration 8 --understate 0.3
 python -B -m unittest discover -s tests -v
 ```
 
-Activate your virtual environment before installation if using one. Outputs are
+Outputs are
 `artifacts/comparison.json` and `artifacts/comparison.svg`; open the SVG in a
 browser or image viewer. `--output PATH` selects another directory. Generated
 artifacts are ignored by Git. CLI errors return a nonzero exit code.
@@ -40,47 +42,52 @@ artifacts are ignored by Git. CLI errors return a nonzero exit code.
 | `requirements.txt` | Declares the NumPy dependency. |
 | `.gitignore` | Excludes environments, Python caches and generated artifacts. |
 
-```mermaid
-flowchart LR
-    X[Synthetic 6D points] --> P[Perplexity Gaussian affinities P]
-    P --> N[No exaggeration]
-    P --> U[Uniform early attraction]
-    P --> S[Thresholded early attraction]
-    N --> G[Student-t forces and momentum]
-    U --> G
-    S --> G
-    G --> J[Embedding and history JSON]
-    G --> V[Comparison SVG]
-```
+![t-SNE early exaggeration · Architecture and data flow](docs/architecture.svg)
 
 ## Mathematics and phase changes
 
-High-dimensional conditionals are Gaussian probabilities with self-probabilities
-zero. Each row's precision is fitted to the requested perplexity by binary
-search; `P = (conditional + conditional.T)/(2*n)` is symmetric and sums to one.
-Duplicate points can make a target perplexity unattainable; they still produce
-a valid finite distribution. All-pairs storage and computation are quadratic,
-so this implementation is intended for small examples.
+Each row of $`C`$ contains Gaussian conditional probabilities with a zero
+diagonal. Binary search adjusts each row's precision to target the requested
+perplexity. With $`n`$ input points, the symmetric joint probabilities are
 
-Let `nu[i,j] = 1/(1 + squared_distance(y[i],y[j]))`, with zero diagonal, and
-`Q = nu / sum(nu)`. During early iterations the attractive weights `W` are:
+```math
+P = \frac{C+C^\top}{2n}.
+```
 
-| Mode | Early `W[i,j]` |
+Duplicate points can make a target perplexity unattainable, but the
+probability matrix stays finite and sums to one. This exact algorithm
+uses quadratic storage and work per iteration.
+
+For embedded points $`y_i`$, define $`\nu_{ii}=0`$. For distinct points, use
+
+```math
+\nu_{ij} = \frac{1}{1+\lVert y_i-y_j\rVert^2}, \qquad Z=\sum_{i,j}\nu_{ij}, \qquad Q_{ij}=\frac{\nu_{ij}}{Z}.
+```
+
+During early iterations, let $`a`$ be `exaggeration` and $`b`$ be `understate`.
+
+| Mode | Early attraction weight $`W_{ij}`$ |
 | --- | --- |
-| `none` | `P[i,j]` |
-| `standard` | `exaggeration * P[i,j]` |
-| `selective` | `exaggeration * P[i,j]` above the threshold, otherwise `understate * P[i,j]` |
+| `none` | $`P_{ij}`$ |
+| `standard` | $`aP_{ij}`$ |
+| `selective` | $`aP_{ij}`$ when $`P_{ij}`$ exceeds the threshold, otherwise $`bP_{ij}`$ |
 
-At iteration `exaggeration_steps`, every mode restores `W=P`. `W` is deliberately
-**not normalized**: normalizing a uniformly exaggerated matrix would cancel the
-effect. The force is `4 * sum_j((W-Q)[i,j] * nu[i,j] * (y[i]-y[j]))`.
+At iteration `exaggeration_steps` all modes restore $`W=P`$. Renormalizing
+$`W`$ during early iterations would cancel uniform exaggeration. For symmetric
+$`W`$, the optimizer computes the following energy and gradient.
 
-For arbitrary symmetric `W`, that gradient corresponds to the energy
-`sum(W * log(1 + squared_distance)) + log(sum(nu))`. It does **not** correspond
-to `KL(W||Q)` when `W` has nonunit mass. With `W=P`, the energy differs from
-ordinary `KL(P||Q)` by a constant. Each logged `kl_original_p` is calculated
-against the original normalized `P`, including during early iterations, so
-the diagnostic uses the same definition across all modes.
+```math
+E = \sum_{i,j} W_{ij} \log(1+\lVert y_i-y_j\rVert^2) + \log Z.
+```
+
+```math
+\nabla_{y_i} E = 4 \sum_j (W_{ij}-Q_{ij}) \nu_{ij} (y_i-y_j).
+```
+
+When $`W=P`$, this energy differs from the KL divergence by a constant.
+That equivalence breaks when the weights have nonunit mass. Each logged
+`kl_original_p` uses the original normalized $`P`$ for every schedule,
+including during the early phase.
 
 The optimizer uses adaptive gains, momentum and recentering. This exact example
 does not implement Barnes-Hut trees, FFT acceleration or a transform for unseen
